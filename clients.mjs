@@ -857,14 +857,14 @@ export function getAgyApiConfig(env = process.env) {
   return { origin, csrf };
 }
 
-async function agyConversationRpc(method, body, env = process.env) {
+async function agyConversationRpc(method, body, env = process.env, { timeoutMs = 8_000 } = {}) {
   const api = getAgyApiConfig(env);
   if (!api) throw new Error("未检测到 Antigravity 本地会话接口环境变量。");
 
   const res = await fetch(`${api.origin}/product.v1.ConversationService/${method}`, {
     method: "POST",
     redirect: "error",
-    signal: AbortSignal.timeout(8_000),
+    signal: AbortSignal.timeout(timeoutMs),
     headers: {
       "Content-Type": "application/json",
       "Connect-Protocol-Version": "1",
@@ -873,21 +873,42 @@ async function agyConversationRpc(method, body, env = process.env) {
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    throw new Error(`Antigravity ConversationService/${method} 返回 HTTP ${res.status}`);
+    let code = "";
+    let detail = "";
+    try {
+      const text = await res.text();
+      try {
+        const parsed = JSON.parse(text);
+        code = typeof parsed?.code === "string" ? parsed.code : "";
+        detail = typeof parsed?.message === "string" ? parsed.message : text;
+      } catch {
+        detail = text;
+      }
+    } catch {
+      // ignore body read error
+    }
+    const err = new Error(
+      `Antigravity ConversationService/${method} 返回 HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`
+    );
+    err.status = res.status;
+    err.code = code;
+    err.detail = detail;
+    throw err;
   }
   const json = await res.json();
   return json?.conversation || json;
 }
 
-export async function getAgyConversation(conversationId, env = process.env) {
-  return agyConversationRpc("GetConversation", { conversationId }, env);
+export async function getAgyConversation(conversationId, env = process.env, options = {}) {
+  return agyConversationRpc("GetConversation", { conversationId }, env, options);
 }
 
-export async function updateAgyTitle(conversationId, title, env = process.env) {
+export async function updateAgyTitle(conversationId, title, env = process.env, options = {}) {
   return agyConversationRpc(
     "UpdateConversation",
     { conversationId, annotations: { title } },
-    env
+    env,
+    options
   );
 }
 
