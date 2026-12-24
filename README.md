@@ -1,5 +1,7 @@
 # Agent Session Namer · 会话命名助手
 
+Configurable session titles for desktop AI coding assistants — Codex, Antigravity, OpenCode, MiniMax, WorkBuddy and ZCode. Node.js 20+, no third-party runtime dependencies. Titles follow the host session's own model by default; the plugin never swaps your chat model, writes to client databases, or requires an `AGENTS.md` in your project. Install from the Codex plugin marketplace: `codex plugin marketplace add wujiawei981174888-blip/agent-session-namer`
+
 为 Codex、Antigravity、OpenCode、MiniMax、WorkBuddy 和 ZCode 生成会话标题。3.2 采用 Node.js 20+，没有第三方运行时依赖。MiniMax 桌面版和 CLI 分别打包，共用一套命名偏好。
 
 默认跟随宿主的会话模型或原生标题流程。例如任务是「《星河游记》修复地图缩放」，模板 `{project}-{task}` 可生成「星河游记-修复地图缩放」。插件不更换聊天模型，不写入客户端数据库，不要求项目添加 `AGENTS.md`。
