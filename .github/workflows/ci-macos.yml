@@ -1,0 +1,36 @@
+name: CI (macOS weekly)
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: macos-latest · Node ${{ matrix.node }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20", "22", "24"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Build plugin bundles
+        run: node build.mjs
+
+      - name: Verify generated bundles are in sync
+        run: git diff --exit-code plugins .agents .minimax-plugin .claude-plugin .codebuddy-plugin .zcode-plugin
+
+      - name: Run unit tests
+        run: npm test
