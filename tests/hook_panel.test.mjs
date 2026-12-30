@@ -786,4 +786,33 @@ describe("hooks, sidebar rename, panel security & build sync", () => {
     );
     assert.equal(JSON.parse(fs.readFileSync(statePathFor("antigravity", subSidApi), "utf8")).reason, "subagent");
   });
+
+  it("includes Plan Mode read-only fallback guidance in Antigravity host file-handoff prompt", async () => {
+    const reply = await handleHook("antigravity", {
+      conversationId: "conv-plan-mode-hint-1",
+      lastUserInput: "检查一下当前插件状态",
+      invocationNum: 0,
+      initialNumSteps: 0,
+      artifactDirectoryPath: path.join(tmp, "plan-mode-artifact"),
+    });
+    const ctx = reply.injectSteps[0].systemMessage.systemMessage;
+    assert.match(ctx, /Plan Mode/);
+    assert.match(ctx, /write_file/);
+    assert.match(ctx, /建议标题/);
+  });
+
+  it("ignores EPERM errors when removing temporary directories", async () => {
+    const { removeTempDir } = await import("../clients.mjs");
+    const orig = fs.rmSync;
+    fs.rmSync = () => {
+      const err = new Error("EPERM: simulated lock");
+      err.code = "EPERM";
+      throw err;
+    };
+    try {
+      assert.doesNotThrow(() => removeTempDir(path.join(tmp, "locked-temp-dir")));
+    } finally {
+      fs.rmSync = orig;
+    }
+  });
 });

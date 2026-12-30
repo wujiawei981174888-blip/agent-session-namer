@@ -201,7 +201,7 @@ export function buildHostResponse(
     ? `node ${script} rename ${app} --stdin --sid ${sanitizeSid(app, sid)}${request ? " --request " + request : ""}`
     : "";
   const renameInstruction = useFileHandoff
-    ? `先用 write_file 工具（覆盖写入）将一行纯文本标题写入 ${titleFile}（只写标题本身），再同步执行一次以下固定命令完成改名并自动清理临时文件：${fileRenameCmd} 。禁止将标题或用户输入拼入命令、管道或脚本。`
+    ? `先用 write_file 工具（覆盖写入）将一行纯文本标题写入 ${titleFile}（只写标题本身），再同步执行一次以下固定命令完成改名并自动清理临时文件：${fileRenameCmd} 。禁止将标题或用户输入拼入命令、管道或脚本。若当前处于只读/规划阶段（如 Plan Mode）导致 write_file 被禁用或拒绝，不要报错也不要反复重试——若本轮随后退出规划阶段并获得写权限，再执行写文件与改名命令；若本轮仅作只读答复，则直接跳过命令，在普通文字答复末尾附一行建议标题。`
     : native
       ? `执行一次以下固定命令，启动后通过工具独立的标准输入传入一行纯文本标题并换行 ${renameCmd} 。禁止将标题或用户输入拼入命令、管道或脚本。遵守沙箱权限，无法独立传入标准输入时仅给建议。`
       : "有宿主专用改名工具且确认不会覆盖手动标题时可用于当前会话，否则仅在普通答复末尾附建议标题。禁止用命令、数据库或其他模型改名。";

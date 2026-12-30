@@ -23,6 +23,16 @@ function isFile(p) {
   }
 }
 
+export function removeTempDir(dir) {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  } catch {
+    // Windows antivirus or exiting child processes can briefly lock temp dirs;
+    // never discard a completed model result or discovery list on cleanup EPERM.
+  }
+}
+
 export function which(name) {
   const pathEnv = process.env.PATH || "";
   const rawExts = IS_WIN
@@ -480,7 +490,7 @@ export async function runCodexExec(c, instructions, payload) {
     });
     return stdout;
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    removeTempDir(tmp);
   }
 }
 
@@ -495,7 +505,7 @@ export async function runAgyPrint(c, instructions, payload) {
     });
     return stdout;
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    removeTempDir(tmp);
   }
 }
 
@@ -652,7 +662,7 @@ async function runSuggestionCli(app, args, stdin = "", timeoutMs = 15000) {
     const env = { ...process.env, ASN_GENERATING: "1", NO_COLOR: "1" };
     return (await runCommand(bin, [...base, ...args], { stdin, cwd, env, timeoutMs })).stdout;
   } finally {
-    fs.rmSync(cwd, { recursive: true, force: true });
+    removeTempDir(cwd);
   }
 }
 
@@ -730,7 +740,7 @@ async function zGenerate(model, prompt) {
       } }) + "\n");
     });
   } finally {
-    fs.rmSync(cwd, { recursive: true, force: true });
+    removeTempDir(cwd);
   }
 }
 
@@ -786,7 +796,7 @@ export async function listModels(app) {
         addModelRow(rows, line.slice(0, idx).trim(), line.slice(idx + 1).trim());
       }
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
     source = "Antigravity · agy models";
   } else if (app === "opencode") {
