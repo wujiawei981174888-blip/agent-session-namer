@@ -346,19 +346,22 @@ export function createPanelServer({ host = HOST, listModels = C.listModels, gene
 
 function openBrowser(url) {
   try {
+    let child;
     if (process.platform === "darwin") {
-      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
-      return true;
-    }
-    if (process.platform === "win32") {
-      spawn("cmd", ["/c", "start", "", url], {
+      child = spawn("open", [url], { detached: true, stdio: "ignore" });
+    } else if (process.platform === "win32") {
+      child = spawn("cmd", ["/c", "start", "", url], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
-      }).unref();
-      return true;
+      });
+    } else {
+      child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
     }
-    spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    child.on("error", () => {
+      // ignore spawn errors so the HTTP server stays alive for manual link access
+    });
+    child.unref();
     return true;
   } catch {
     return false;

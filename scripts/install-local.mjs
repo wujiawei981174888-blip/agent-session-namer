@@ -168,56 +168,56 @@ function installOpencode({ exe, dryRun, homeDir = os.homedir() }) {
   const settingsSkillDest = path.join(skillsDir, "session-settings");
   const existed = fs.existsSync(entryDest) || fs.existsSync(libDest);
 
-  if (!dryRun) {
-    try {
-      // Preflight every destination before writing. Only replace our own unmodified files.
-      const marker = path.join(libDest, ".installed.json");
-      const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-      function checkPath(file) {
-        for (let cur = file; cur !== homeDir && cur !== path.dirname(cur); cur = path.dirname(cur)) {
-          if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) {
-            throw new Error(`拒绝写入链接 ${cur}`);
-          }
+  try {
+    // Preflight every destination before writing (including in dryRun). Only replace our own unmodified files.
+    const marker = path.join(libDest, ".installed.json");
+    const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    function checkPath(file) {
+      for (let cur = file; cur !== homeDir && cur !== path.dirname(cur); cur = path.dirname(cur)) {
+        if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) {
+          throw new Error(`拒绝写入链接 ${cur}`);
         }
       }
-      checkPath(marker);
-      if (fs.existsSync(marker) && fs.statSync(marker).nlink !== 1) throw new Error("安装记录存在多个硬链接");
-      if (fs.existsSync(legacyMjs)) throw new Error("检测到旧版 .mjs 入口，请先备份并移出插件目录");
-      const previous = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, "utf8")) : {};
-      const next = {};
-      const copies = [];
-      function plan(src, dest) {
-        checkPath(dest);
-        const key = path.relative(cfgDir, dest);
-        if (fs.statSync(src).isDirectory()) {
-          if (fs.existsSync(dest) && !Object.keys(previous).some(k => k.startsWith(key + path.sep))) {
-            throw new Error(`已有同名目录，已保留 ${dest}`);
-          }
-          for (const item of fs.readdirSync(src)) plan(path.join(src, item), path.join(dest, item));
-          return;
+    }
+    checkPath(marker);
+    if (fs.existsSync(marker) && fs.statSync(marker).nlink !== 1) throw new Error("安装记录存在多个硬链接");
+    if (fs.existsSync(legacyMjs)) throw new Error("检测到旧版 .mjs 入口，请先备份并移出插件目录");
+    const previous = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, "utf8")) : {};
+    const next = {};
+    const copies = [];
+    function plan(src, dest) {
+      checkPath(dest);
+      const key = path.relative(cfgDir, dest);
+      if (fs.statSync(src).isDirectory()) {
+        if (fs.existsSync(dest) && !Object.keys(previous).some(k => k.startsWith(key + path.sep))) {
+          throw new Error(`已有同名目录，已保留 ${dest}`);
         }
-        if (fs.existsSync(dest) && (fs.statSync(dest).nlink !== 1 || previous[key] !== digest(dest))) {
-          throw new Error(`已有同名文件或本地修改，已保留 ${dest}`);
-        }
-        next[key] = digest(src);
-        copies.push([src, dest]);
+        for (const item of fs.readdirSync(src)) plan(path.join(src, item), path.join(dest, item));
+        return;
       }
-      plan(path.join(OPENCODE_PLUGIN_DIR, PLUGIN_NAME), libDest);
-      plan(path.join(OPENCODE_PLUGIN_DIR, "skills/session-title"), titleSkillDest);
-      plan(path.join(OPENCODE_PLUGIN_DIR, "skills/session-settings"), settingsSkillDest);
-      plan(path.join(OPENCODE_PLUGIN_DIR, PLUGIN_NAME + ".js"), entryDest);
+      if (fs.existsSync(dest) && (fs.statSync(dest).nlink !== 1 || previous[key] !== digest(dest))) {
+        throw new Error(`已有同名文件或本地修改，已保留 ${dest}`);
+      }
+      next[key] = digest(src);
+      copies.push([src, dest]);
+    }
+    plan(path.join(OPENCODE_PLUGIN_DIR, PLUGIN_NAME), libDest);
+    plan(path.join(OPENCODE_PLUGIN_DIR, "skills/session-title"), titleSkillDest);
+    plan(path.join(OPENCODE_PLUGIN_DIR, "skills/session-settings"), settingsSkillDest);
+    plan(path.join(OPENCODE_PLUGIN_DIR, PLUGIN_NAME + ".js"), entryDest);
+    if (!dryRun) {
       for (const [src, dest] of copies) {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(src, dest);
       }
       fs.writeFileSync(marker, JSON.stringify(next));
-    } catch (err) {
-      return {
-        status: "failed",
-        path: exe,
-        error: `OpenCode 插件复制失败: ${err?.message || err}`,
-      };
     }
+  } catch (err) {
+    return {
+      status: "failed",
+      path: exe,
+      error: `OpenCode 插件复制失败: ${err?.message || err}`,
+    };
   }
 
   return {

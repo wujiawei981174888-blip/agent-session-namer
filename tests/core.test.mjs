@@ -18,6 +18,7 @@ import {
   effective,
   extractFolderHint,
   generate,
+  isConfiguredButMissing,
   isGreeting,
   isSensitive,
   loadConfig,
@@ -26,6 +27,7 @@ import {
   projectHint,
   saveConfig,
   validate,
+  writeAtomic,
 } from "../core.mjs";
 import { installLocal } from "../scripts/install-local.mjs";
 
@@ -387,5 +389,35 @@ base_url = "http://127.0.0.1:11434/v1"
     assert.equal(freshRes.ok, true);
     assert.equal(freshRes.results.antigravity.status, "installed");
     assert.equal(freshRes.results.codex.status, "skipped");
+  });
+
+  it("preserves original settings on persistent writeAtomic EPERM and detects missing configured file", () => {
+    assert.equal(isConfiguredButMissing(), false);
+    const saved = saveConfig({
+      ...cloneDefaults(),
+      platforms: { antigravity: "client" },
+      overrides: { antigravity: { model: "gemini-4-hydrogen-low" } },
+    });
+    assert.equal(saved.platforms.antigravity, "client");
+    assert.equal(isConfiguredButMissing(), false);
+
+    const cfgPath = path.join(tmp, "settings.json");
+    const originalBytes = fs.readFileSync(cfgPath, "utf8");
+    const origRename = fs.renameSync;
+    fs.renameSync = () => {
+      const err = new Error("EPERM: simulated persistent lock");
+      err.code = "EPERM";
+      throw err;
+    };
+    try {
+      assert.throws(() => writeAtomic(cfgPath, { broken: true }), /EPERM/);
+      assert.equal(fs.existsSync(cfgPath), true);
+      assert.equal(fs.readFileSync(cfgPath, "utf8"), originalBytes);
+    } finally {
+      fs.renameSync = origRename;
+    }
+
+    fs.rmSync(cfgPath, { force: true });
+    assert.equal(isConfiguredButMissing(), true);
   });
 });

@@ -108,11 +108,19 @@ export function createOpenCodePlugin() {
           const sid = e?.sessionID || "";
           // Never reclassify later title changes (including manual edits) as our own.
           if (sid && fs.existsSync(statePathFor("opencode", sid))) return;
+          const info = sid ? await getSession(sid).catch(() => null) : null;
+          if (info?.parentID) return;
           const cached = sid ? PROMPT_CACHE.get(sid) : null;
           const promptText = cached?.prompt || extractTextFromEventMessages(e?.messages);
-          const cwd = cached?.cwd || (sid ? await sessionDir(sid) : ctx.location?.directory || "");
+          const cwd = cached?.cwd || info?.location?.directory || ctx.location?.directory || "";
 
-          if (isSensitive(promptText.slice(0, c.max_chars))) return;
+          if (
+            isSlashCommand(promptText) ||
+            isGreeting(promptText) ||
+            isSensitive(promptText.slice(0, c.max_chars))
+          ) {
+            return;
+          }
 
           const systemText = buildOpenCodeTitleSystemPrompt(c, promptText, cwd);
           if (Array.isArray(e?.system)) {
@@ -149,7 +157,9 @@ export function createOpenCodePlugin() {
           const c = effective(loadConfig(), "opencode");
           if (!c.enabled || c.disabled.includes("opencode")) return;
 
-          const cwd = await sessionDir(sid);
+          const info = await getSession(sid).catch(() => null);
+          if (info?.parentID) return;
+          const cwd = info?.location?.directory || ctx.location?.directory || "";
           const turn = e?.messageID ? String(e.messageID) : undefined;
           rememberPrompt(sid, { prompt: promptText, cwd, turn });
 

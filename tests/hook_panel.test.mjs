@@ -896,4 +896,184 @@ describe("hooks, sidebar rename, panel security & build sync", () => {
       saveConfig(savedCfg);
     }
   });
+
+  it("pauses naming when configured settings disappear instead of falling back to host", async () => {
+    saveConfig({ ...cloneDefaults(), platforms: { antigravity: "client" }, overrides: { antigravity: { model: "gemini-4-hydrogen-low" } } });
+    fs.rmSync(path.join(tmp, "settings.json"), { force: true });
+    const reply = await handleHook("antigravity", {
+      conversationId: "conv-missing-cfg-1",
+      lastUserInput: "星河排查配置丢失",
+      invocationNum: 0,
+      initialNumSteps: 0,
+    });
+    assert.deepEqual(reply, {});
+    const errLog = JSON.parse(fs.readFileSync(path.join(tmp, "error-antigravity.json"), "utf8"));
+    assert.equal(errLog.stage, "config");
+  });
+
+  it("enforces disable switch and TTL on pending handoff, supports Route A retry and strict_silent", async () => {
+    // 1. strict_silent: true records suggested without injecting any command
+    saveConfig({
+      ...cloneDefaults(),
+      platforms: { antigravity: "local" },
+      overrides: { antigravity: { strict_silent: true } },
+    });
+    const silentReply = await handleHook(
+      "antigravity",
+      { conversationId: "conv-strict-silent-1", lastUserInput: "星河严格静默验证", invocationNum: 0 },
+      { hasAgyApi: () => false }
+    );
+    assert.deepEqual(silentReply, {});
+    assert.equal(JSON.parse(fs.readFileSync(statePathFor("antigravity", "conv-strict-silent-1"), "utf8")).status, "suggested");
+
+    // 2. Route A (strict_silent: false): unapplied handoff retries on turn 2 without re-calling generate
+    saveConfig({
+      ...cloneDefaults(),
+      platforms: { antigravity: "client" },
+      overrides: { antigravity: { model: "gemini-4-hydrogen-low", strict_silent: false } },
+    });
+    let genCalls = 0;
+    const mockGen = async () => {
+      genCalls++;
+      return "星河游记-客户端低档拟题";
+    };
+    const r1 = await handleHook(
+      "antigravity",
+      { conversationId: "conv-route-a-1", lastUserInput: "星河第一轮", invocationNum: 0, initialNumSteps: 0 },
+      { hasAgyApi: () => false, generate: mockGen }
+    );
+    const ctx1 = r1.injectSteps[0].systemMessage.systemMessage;
+    assert.match(ctx1, /指定模型/);
+    const req1 = ctx1.match(/--request ([0-9a-f]{24})/)[1];
+    assert.equal(genCalls, 1);
+
+    // Turn 2 with different turn key reuses pendingTitle & request without calling mockGen again
+    const r2 = await handleHook(
+      "antigravity",
+      { conversationId: "conv-route-a-1", lastUserInput: "星河第二轮追问", invocationNum: 0, initialNumSteps: 2 },
+      { hasAgyApi: () => false, generate: mockGen }
+    );
+    assert.equal(genCalls, 1);
+    assert.match(r2.injectSteps[0].systemMessage.systemMessage, new RegExp(`--request ${req1}`));
+
+    // Disabling plugin cancels pending request on applyRename
+    saveConfig({ ...loadConfig(), enabled: false });
+    const disabledRes = await applyRename("antigravity", "conv-route-a-1", "星河游记-客户端低档拟题", {
+      request: req1,
+      deps: {
+        hasAgyApi: () => true,
+        getAgyConversation: async () => ({ id: "conv-route-a-1", metadata: {}, annotations: { title: "New" } }),
+        updateAgyTitle: async () => {
+          throw new Error("should not update when disabled");
+        },
+      },
+    });
+    assert.equal(disabledRes.status, "skipped");
+    assert.equal(disabledRes.reason, "disabled");
+
+    // Re-enable and simulate expired TTL
+    saveConfig({ ...loadConfig(), enabled: true });
+    const stPath = statePathFor("antigravity", "conv-route-a-1");
+    const st = JSON.parse(fs.readFileSync(stPath, "utf8"));
+    st.createdAt = Date.now() - 31 * 60 * 1000;
+    fs.writeFileSync(stPath, JSON.stringify(st));
+    const expiredRes = await applyRename("antigravity", "conv-route-a-1", "星河游记-客户端低档拟题", {
+      request: req1,
+      deps: { hasAgyApi: () => true },
+    });
+    assert.equal(expiredRes.status, "skipped");
+    assert.equal(expiredRes.reason, "stale_request");
+
+    // Unquotable Windows path with '!' must never emit 'node null rename'
+    if (process.platform === "win32") {
+      const bangReply = await handleHook(
+        "antigravity",
+        { conversationId: "conv-bang-path-1", lastUserInput: "星河特殊路径", invocationNum: 0 },
+        { hasAgyApi: () => false, generate: mockGen, scriptPath: "C:\\dir!bad\\hook.mjs" }
+      );
+      assert.doesNotMatch(JSON.stringify(bangReply), /node null rename/);
+    }
+  });
+
+  it("keeps --from-file temp file intact when session lock is busy", async () => {
+    saveConfig({ ...cloneDefaults(), platforms: { antigravity: "host" } });
+    const artifactDir = path.join(tmp, "busy-artifact");
+    const sid = "conv-busy-file-1";
+    const reply = await handleHook("antigravity", {
+      conversationId: sid,
+      lastUserInput: "星河忙锁保留文件",
+      invocationNum: 0,
+      initialNumSteps: 0,
+      artifactDirectoryPath: artifactDir,
+    });
+    const req = reply.injectSteps[0].systemMessage.systemMessage.match(/--request ([0-9a-f]{24})/)[1];
+    const titleFile = path.join(artifactDir, "scratch", `asn-title-${req}.txt`);
+    fs.mkdirSync(path.dirname(titleFile), { recursive: true });
+    fs.writeFileSync(titleFile, "星河游记-忙锁测试\n", "utf8");
+
+    const lockPath = statePathFor("antigravity", sid).replace(/\.json$/, ".lock");
+    fs.writeFileSync(lockPath, "");
+    try {
+      const out = execFileSync(
+        process.execPath,
+        [path.join(ROOT, "hook.mjs"), "rename", "antigravity", "--from-file", "--request", req],
+        {
+          env: {
+            ...process.env,
+            ASN_HOME: tmp,
+            ANTIGRAVITY_CONVERSATION_ID: sid,
+            ANTIGRAVITY_LS_ADDRESS: "",
+            ANTIGRAVITY_CSRF_TOKEN: "",
+          },
+          encoding: "utf8",
+        }
+      );
+      const parsed = JSON.parse(out.trim());
+      assert.equal(parsed.status, "skipped");
+      assert.equal(parsed.reason, "busy");
+      assert.equal(fs.existsSync(titleFile), true);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+  });
+
+  it("splits Codex RPC into separate read and write sessions around model generation", async () => {
+    const sid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+    const thread = { createdAt: 9999999999, name: "initial" };
+    let rpcSessions = 0;
+    let inRpcDuringGen = false;
+    let activeRpc = false;
+    const withCodexRpc = async (fn) => {
+      rpcSessions++;
+      activeRpc = true;
+      try {
+        return await fn(async (method, params) => {
+          if (method === "thread/read") return { thread: { ...thread } };
+          if (method === "thread/name/set") {
+            thread.name = params.name;
+            return {};
+          }
+          throw new Error("unexpected " + method);
+        });
+      } finally {
+        activeRpc = false;
+      }
+    };
+    saveConfig({ ...cloneDefaults(), engine: "local", frequency: "once" });
+    await handleHook(
+      "codex",
+      { session_id: sid, prompt: "《星河游记》拆连验证", turn_id: "split-1" },
+      {
+        withCodexRpc,
+        waitBackoffMs: [0],
+        generate: async () => {
+          inRpcDuringGen = activeRpc;
+          return "星河游记-拆连验证";
+        },
+      }
+    );
+    assert.equal(rpcSessions, 2);
+    assert.equal(inRpcDuringGen, false);
+    assert.equal(thread.name, "星河游记-拆连验证");
+  });
 });

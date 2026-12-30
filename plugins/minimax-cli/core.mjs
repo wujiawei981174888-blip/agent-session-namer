@@ -29,6 +29,7 @@ export const SCOPED = Object.freeze([
   "max_chars",
   "frequency",
   "protect",
+  "strict_silent",
 ]);
 
 export const MODEL_RE = /^[\w][\w./:#-]{0,119}$/;
@@ -50,6 +51,7 @@ export const DEFAULT = Object.freeze({
   max_chars: 1800,
   language: "简体中文",
   protect: true,
+  strict_silent: false,
   frequency: "once",
   enabled: true,
   overrides: {},
@@ -63,6 +65,21 @@ export function dataDir() {
 
 export function settingsPath() {
   return path.join(dataDir(), "settings.json");
+}
+
+export function configuredMarkerPath() {
+  return path.join(dataDir(), ".configured");
+}
+
+export function isConfiguredButMissing() {
+  const file = settingsPath();
+  if (fs.existsSync(file)) return false;
+  const dir = dataDir();
+  return (
+    fs.existsSync(configuredMarkerPath()) ||
+    fs.existsSync(path.join(dir, "settings.pre-upgrade.json")) ||
+    fs.existsSync(path.join(dir, "settings.previous.json"))
+  );
 }
 
 export function codexHome() {
@@ -79,6 +96,18 @@ export function readJsonIfExists(filePath) {
   return JSON.parse(raw);
 }
 
+function syncPause(ms) {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback pause
+    }
+  }
+}
+
 export function writeAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -88,26 +117,27 @@ export function writeAtomic(filePath, data) {
     `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
   fs.writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
-  try {
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
-    // Windows fallback when destination briefly locked
-    if (process.platform === "win32" && (err.code === "EPERM" || err.code === "EACCES")) {
-      try {
-        fs.rmSync(filePath, { force: true });
-        fs.renameSync(tmp, filePath);
-        return;
-      } catch {
-        // fall through to cleanup
-      }
-    }
+  const delays = process.platform === "win32" ? [0, 30, 80, 150, 250] : [0];
+  let lastErr = null;
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i] > 0) syncPause(delays[i]);
     try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      // ignore cleanup error
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const retryable =
+        process.platform === "win32" &&
+        (err.code === "EPERM" || err.code === "EACCES" || err.code === "EBUSY");
+      if (!retryable) break;
     }
-    throw err;
   }
+  try {
+    fs.rmSync(tmp, { force: true });
+  } catch {
+    // ignore cleanup error
+  }
+  throw lastErr;
 }
 
 function normalizeEngine(val) {
@@ -178,7 +208,11 @@ export function validate(c, { allowEmptyModel = true } = {}) {
   if (!["once", "dynamic"].includes(c.frequency)) {
     throw new Error("检查命名频率与开关");
   }
-  if (typeof c.enabled !== "boolean" || typeof c.protect !== "boolean") {
+  if (
+    typeof c.enabled !== "boolean" ||
+    typeof c.protect !== "boolean" ||
+    typeof c.strict_silent !== "boolean"
+  ) {
     throw new Error("检查命名频率与开关");
   }
   if (!LANGUAGES.includes(c.language)) {
@@ -279,6 +313,13 @@ export function saveConfig(c) {
     }
   }
   writeAtomic(file, cleanCfg);
+  try {
+    if (!fs.existsSync(configuredMarkerPath())) {
+      fs.writeFileSync(configuredMarkerPath(), "1\n", { encoding: "ascii", mode: 0o600 });
+    }
+  } catch {
+    // best-effort marker
+  }
   return cleanCfg;
 }
 

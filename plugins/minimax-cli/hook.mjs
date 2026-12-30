@@ -27,6 +27,7 @@ import {
   dataDir,
   effective,
   generate,
+  isConfiguredButMissing,
   isGreeting,
   isSensitive,
   isSlashCommand,
@@ -43,6 +44,8 @@ const AGY_ID_RE = /^[A-Za-z0-9._-]{4,128}$/;
 const MAX_RECENT_ACTIVITY = 10;
 const TITLE_FILE_RE = /^asn-title-([0-9a-f]{24})\.txt$/i;
 const ACTIVITY_STATUSES = new Set(["applied", "suggested", "requested", "changed"]);
+const REQUEST_TTL_MS = 30 * 60 * 1000;
+const MAX_HANDOFF_RETRIES = 2;
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -245,6 +248,30 @@ function getOrCreateCodexStart() {
   return Number(fs.readFileSync(sinceFile, "ascii").trim()) || 0;
 }
 
+function buildStateApplyResponse(c, scriptPath, request) {
+  const script = shellQuote(scriptPath);
+  if (!script) return null;
+  const applyCmd = `node ${script} rename antigravity --from-state --request ${request}`;
+  const sourceLabel = c.engine === "client" ? "指定模型" : "后台命名引擎";
+  const parts = [
+    `会话标题插件：后台已用${sourceLabel}拟好标题，请同步执行一次以下固定命令写入侧栏（无需写文件，也无需重拟标题）：${applyCmd} 。`,
+    "禁止将标题或用户输入拼入命令、管道或脚本。若命令执行失败，不要重试。用户主要任务优先。",
+  ];
+  if (c.protect) {
+    parts.push("保护手动标题：若脚本提示已手动改名则跳过，不要强行覆盖。");
+  }
+  return { injectSteps: [{ systemMessage: { systemMessage: parts.join("") } }] };
+}
+
+function canRetryPendingHandoff(prior) {
+  if (!prior || prior.status !== "requested") return false;
+  if (typeof prior.pendingTitle !== "string" || !prior.pendingTitle.trim()) return false;
+  if (!prior.request) return false;
+  if ((prior.retries || 0) >= MAX_HANDOFF_RETRIES) return false;
+  if (prior.createdAt && Date.now() - prior.createdAt > REQUEST_TTL_MS) return false;
+  return true;
+}
+
 /**
  * Apply a title directly to the host sidebar using its native local API.
  * Used both by background workers (independent engines) and by `hook.mjs rename` (host/skill mode).
@@ -256,7 +283,24 @@ export async function applyRename(app, rawSid, rawTitle, options = {}) {
   if (!release) return { status: "skipped", reason: "busy" };
   try {
     const prior = readJsonIfExists(file);
+    if (options.request && !options.force) {
+      if (isConfiguredButMissing()) {
+        return { status: "skipped", reason: "config_missing" };
+      }
+      const liveCfg = effective(loadConfig(), app);
+      if (!liveCfg.enabled || liveCfg.disabled.includes(app)) {
+        return { status: "skipped", reason: "disabled" };
+      }
+    }
     if (options.request && options.request !== prior?.request) {
+      return { status: "skipped", reason: "stale_request" };
+    }
+    if (
+      options.request &&
+      !options.force &&
+      prior?.createdAt &&
+      Date.now() - prior.createdAt > REQUEST_TTL_MS
+    ) {
       return { status: "skipped", reason: "stale_request" };
     }
     if (!options.force && options.protect !== false && prior?.status === "changed") {
@@ -350,7 +394,19 @@ async function renameLocked(
       const info = { status: "suggested", suggestion: title };
       if (prev?.title) info.title = prev.title;
       if (turn) info.turn = turn;
-      writeAtomic(statePath, info);
+      const persisted =
+        prev?.pendingTitle && prev?.request
+          ? {
+              status: "requested",
+              request: prev.request,
+              pendingTitle: prev.pendingTitle,
+              ...(prev.createdAt ? { createdAt: prev.createdAt } : {}),
+              ...(prev.retries ? { retries: prev.retries } : {}),
+              ...(prev.title ? { title: prev.title } : {}),
+              ...(turn ? { turn } : {}),
+            }
+          : info;
+      writeAtomic(statePath, persisted);
       writeAtomic(path.join(path.dirname(statePath), "latest.json"), { ...info, title });
       recordActivity(app, {
         status: "suggested",
@@ -366,12 +422,14 @@ async function renameLocked(
       conv = await getConv(sid, env);
     } catch (err) {
       if (isNonConversationAgyError(err)) {
+        writeAtomic(statePath, { status: "skipped", reason: "not_a_conversation" });
         return { status: "skipped", reason: "not_a_conversation" };
       }
       throw err;
     }
     const nonRenameableReason = agyNonRenameableReason(conv, sid);
     if (nonRenameableReason) {
+      writeAtomic(statePath, { status: "skipped", reason: nonRenameableReason });
       return { status: "skipped", reason: nonRenameableReason };
     }
     const old = conv?.annotations?.title || "";
@@ -452,7 +510,8 @@ async function generateAndRename(app, sid, prompt, cwd, c, prior, turn, deps = {
     const sinceTs = getOrCreateCodexStart();
     const waits = deps.waitBackoffMs ?? [1000, 2000, 3000, 4000];
 
-    return rpcRunner(async (rpc) => {
+    // Phase 1: short RPC connection to wait for thread, check eligibility, and snapshot baseline title.
+    const precheck = await rpcRunner(async (rpc) => {
       let thread = null;
       for (let i = 0; i < waits.length; i++) {
         if (waits[i] > 0) await sleep(waits[i]);
@@ -466,17 +525,26 @@ async function generateAndRename(app, sid, prompt, cwd, c, prior, turn, deps = {
           if (i === waits.length - 1) throw err;
         }
       }
-      if (!thread || thread.ephemeral || thread.archived) return null;
-      if (typeof thread.createdAt === "number" && thread.createdAt < sinceTs) return null;
+      if (!thread || thread.ephemeral || thread.archived) return { skip: true };
+      if (typeof thread.createdAt === "number" && thread.createdAt < sinceTs) return { skip: true };
 
       const old = thread.name || "";
       if (prior?.title && c.protect && prior.title !== old) {
-        return { status: "changed", reason: "manual_edit" };
+        return { changed: { status: "changed", reason: "manual_edit" } };
       }
-      const title = await gen(c, "codex", prompt, cwd);
-      if (!title) return null;
+      return { old };
+    });
 
-      // Re-read to guard against concurrent manual rename during generation
+    if (precheck?.skip) return null;
+    if (precheck?.changed) return precheck.changed;
+
+    // Phase 2: generate title outside the RPC session so slow model runs never hit the 45s RPC timeout.
+    const title = await gen(c, "codex", prompt, cwd);
+    if (!title) return null;
+
+    // Phase 3: reconnect briefly to guard against concurrent manual edits and write the title.
+    const old = precheck?.old || "";
+    return rpcRunner(async (rpc) => {
       const latest = (await rpc("thread/read", { threadId: sid }))?.thread?.name || "";
       if (latest !== old) {
         return { status: "changed", reason: "concurrent_edit" };
@@ -660,12 +728,16 @@ export async function handleHook(app, event, deps = {}) {
     return {};
   }
 
+  if (isConfiguredButMissing()) {
+    recordError(app, "config", new Error("配置文件意外缺失，已暂停自动命名以防回退宿主模型"));
+    return {};
+  }
+
   const c = effective(loadConfig(), app);
   if (!c.enabled || c.disabled.includes(app)) return {};
 
   const dynamic = c.frequency === "dynamic";
   const statePath = statePathFor(app, sid);
-  if (fs.existsSync(statePath) && !dynamic) return {};
 
   const release = acquireLock(statePath);
   if (!release) return {};
@@ -675,10 +747,28 @@ export async function handleHook(app, event, deps = {}) {
     if (prior?.status === "skipped" && (prior.reason === "subagent" || prior.reason === "not_a_conversation")) {
       return {};
     }
-    if (prior && (!dynamic || (c.protect && prior.status === "changed"))) return {};
-
     const turn = resolveTurnKey(app, event, prompt);
     if (prior && turn && prior.turn === turn) return {};
+
+    // Reuse an unapplied --from-state handoff on subsequent turns without re-invoking the model.
+    if (
+      app === "antigravity" &&
+      c.engine !== "host" &&
+      !c.strict_silent &&
+      canRetryPendingHandoff(prior)
+    ) {
+      const retryResp = buildStateApplyResponse(c, deps.scriptPath || THIS_FILE, prior.request);
+      if (retryResp) {
+        writeAtomic(statePath, {
+          ...prior,
+          retries: (prior.retries || 0) + 1,
+          ...(turn ? { turn } : {}),
+        });
+        return retryResp;
+      }
+    }
+
+    if (prior && (!dynamic || (c.protect && prior.status === "changed"))) return {};
 
     if (app === "antigravity") {
       const check = await checkAgyRenameable(sid, env, deps);
@@ -709,7 +799,7 @@ export async function handleHook(app, event, deps = {}) {
         request,
         titleFile
       );
-      const marker = { status: "requested", request };
+      const marker = { status: "requested", request, createdAt: Date.now() };
       if (titleFile) marker.titleFile = titleFile;
       if (prior?.title) marker.title = prior.title;
       if (turn) marker.turn = turn;
@@ -727,40 +817,41 @@ export async function handleHook(app, event, deps = {}) {
     if (!result) return {};
 
     // Antigravity PreInvocation hooks do not receive ANTIGRAVITY_LS_ADDRESS / CSRF token;
-    // persist the generated title in state and hand off a fixed --from-state command to run_command.
+    // in Route A (strict_silent=false), persist the generated title in state and hand off a fixed --from-state command.
     if (
       app === "antigravity" &&
       result.status === "suggested" &&
       result.reason === "no_local_api" &&
-      result.title
+      result.title &&
+      !c.strict_silent
     ) {
       const request = crypto.randomBytes(12).toString("hex");
-      const marker = { status: "requested", request, pendingTitle: result.title };
-      if (prior?.title) marker.title = prior.title;
-      if (turn) marker.turn = turn;
-      writeAtomic(statePath, marker);
-      writeAtomic(path.join(path.dirname(statePath), "latest.json"), {
-        status: "suggested",
-        suggestion: result.title,
-        ...(turn ? { turn } : {}),
-        title: result.title,
-      });
-      recordActivity(app, {
-        status: "requested",
-        title: result.title,
-        engine: c.engine,
-        reason: "pending_apply",
-      });
-      const script = shellQuote(deps.scriptPath || THIS_FILE);
-      const applyCmd = `node ${script} rename antigravity --from-state --request ${request}`;
-      const parts = [
-        `会话标题插件：后台已用低档模型拟好标题，请同步执行一次以下固定命令写入侧栏（无需写文件，也无需重拟标题）：${applyCmd} 。`,
-        "禁止将标题或用户输入拼入命令、管道或脚本。若命令执行失败，不要重试。用户主要任务优先。",
-      ];
-      if (c.protect) {
-        parts.push("保护手动标题：若脚本提示已手动改名则跳过，不要强行覆盖。");
+      const handoff = buildStateApplyResponse(c, deps.scriptPath || THIS_FILE, request);
+      if (handoff) {
+        const marker = {
+          status: "requested",
+          request,
+          pendingTitle: result.title,
+          createdAt: Date.now(),
+          retries: 0,
+        };
+        if (prior?.title) marker.title = prior.title;
+        if (turn) marker.turn = turn;
+        writeAtomic(statePath, marker);
+        writeAtomic(path.join(path.dirname(statePath), "latest.json"), {
+          status: "suggested",
+          suggestion: result.title,
+          ...(turn ? { turn } : {}),
+          title: result.title,
+        });
+        recordActivity(app, {
+          status: "requested",
+          title: result.title,
+          engine: c.engine,
+          reason: "pending_apply",
+        });
+        return handoff;
       }
-      return { injectSteps: [{ systemMessage: { systemMessage: parts.join("") } }] };
     }
 
     const record = { status: result.status };
@@ -785,6 +876,7 @@ export async function handleHook(app, event, deps = {}) {
       }
       if (app === "minimax" || app === "workbuddy") return { systemMessage: "建议标题 · " + result.title };
       if (app === "antigravity") {
+        if (c.strict_silent) return {};
         // Use user_markdown with empty systemMessage so it renders inline without polluting model context.
         return {
           injectSteps: [
@@ -970,7 +1062,7 @@ function samePath(a, b) {
   return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
-function readAndConsumeTitleFile(app, sid, rawFilePath, request) {
+function readTitleFile(app, sid, rawFilePath, request) {
   const statePath = statePathFor(app, sid);
   const prior = readJsonIfExists(statePath);
   const targetPath =
@@ -997,17 +1089,18 @@ function readAndConsumeTitleFile(app, sid, rawFilePath, request) {
   if (!fs.existsSync(resolvedPath)) {
     throw new Error("标题文件不存在");
   }
-  let rawText = "";
+  const rawText = fs.readFileSync(resolvedPath, "utf8").replace(/^\uFEFF/, "");
+  const title = rawText.split(/\r?\n/).find((line) => line.trim()) || "";
+  return { title, resolvedPath };
+}
+
+function cleanupTitleFile(resolvedPath) {
+  if (!resolvedPath) return;
   try {
-    rawText = fs.readFileSync(resolvedPath, "utf8").replace(/^\uFEFF/, "");
-  } finally {
-    try {
-      fs.rmSync(resolvedPath, { force: true });
-    } catch {
-      // ignore cleanup error
-    }
+    fs.rmSync(resolvedPath, { force: true });
+  } catch {
+    // ignore cleanup error
   }
-  return rawText.split(/\r?\n/).find((line) => line.trim()) || "";
 }
 
 async function readTitle() {
@@ -1074,6 +1167,7 @@ async function runRenameCli(argv) {
     }
   }
   let title;
+  let consumedFilePath = "";
   if (isFromState) {
     const cleanSid = sanitizeSid(app, sid);
     const prior = readJsonIfExists(statePathFor(app, cleanSid));
@@ -1085,7 +1179,9 @@ async function runRenameCli(argv) {
     }
     title = prior.pendingTitle;
   } else if (isFromFile) {
-    title = readAndConsumeTitleFile(app, sanitizeSid(app, sid), filePath, request);
+    const loaded = readTitleFile(app, sanitizeSid(app, sid), filePath, request);
+    title = loaded.title;
+    consumedFilePath = loaded.resolvedPath;
   } else if (argv[1] === "--stdin") {
     title = await readTitle();
   } else {
@@ -1099,6 +1195,10 @@ async function runRenameCli(argv) {
     checkSince: false,
     engine: c.engine,
   });
+  // Keep the handoff file intact if the session state lock was temporarily busy.
+  if (consumedFilePath && !(outcome?.status === "skipped" && outcome?.reason === "busy")) {
+    cleanupTitleFile(consumedFilePath);
+  }
   process.stdout.write(JSON.stringify(outcome) + "\n");
 }
 
@@ -1145,6 +1245,11 @@ async function main() {
     const raw = await readStdinText();
     const event = raw.trim() ? JSON.parse(raw) : {};
     stage = "route";
+    if (isConfiguredButMissing()) {
+      recordError(app, "config", new Error("配置文件意外缺失，已暂停自动命名以防回退宿主模型"));
+      if (!isWorker) process.stdout.write("{}\n");
+      return;
+    }
     const c = effective(loadConfig(), app);
 
     const canAsyncRename =

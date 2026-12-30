@@ -261,4 +261,69 @@ describe("OpenCode adapter, native plugin, rename & packaging", () => {
     assert.match(prompt, /demo-app/);
     assert.match(prompt, /\{project\}-\{task\}/);
   });
+
+  it("skips slash commands and subagents in OpenCode title/prompt hooks and enforces dryRun preflight", async () => {
+    saveConfig({ ...cloneDefaults(), platforms: { opencode: "host" } });
+    const hooks = {};
+    const sessions = {
+      ses_slash: { id: "ses_slash", title: "", location: { directory: tmp } },
+      ses_sub: { id: "ses_sub", parentID: "ses_root", title: "", location: { directory: tmp } },
+    };
+    const plugin = createOpenCodePlugin();
+    await plugin.setup({
+      location: { directory: tmp },
+      session: {
+        hook: async (name, fn) => {
+          hooks[name] = fn;
+        },
+        get: async ({ sessionID }) => ({ data: sessions[sessionID] }),
+        update: async () => {},
+      },
+    });
+
+    const slashEvent = {
+      sessionID: "ses_slash",
+      messages: [{ role: "user", content: "/compact" }],
+      system: [{ type: "text", text: "original" }],
+    };
+    await hooks.title(slashEvent);
+    assert.equal(slashEvent.system[0].text, "original");
+    assert.equal(fs.existsSync(statePathFor("opencode", "ses_slash")), false);
+
+    const subEvent = {
+      sessionID: "ses_sub",
+      messages: [{ role: "user", content: "子会话任务" }],
+      system: [{ type: "text", text: "original" }],
+    };
+    await hooks.title(subEvent);
+    assert.equal(subEvent.system[0].text, "original");
+    assert.equal(fs.existsSync(statePathFor("opencode", "ses_sub")), false);
+
+    // dryRun must detect local modifications just like real install
+    const dryHome = fs.mkdtempSync(path.join(os.tmpdir(), "asn-oc-dry-"));
+    try {
+      const first = installLocal({
+        buildFn: () => {},
+        findOpencodeFn: () => "opencode",
+        targets: ["opencode"],
+        homeDir: dryHome,
+      });
+      assert.equal(first.ok, true);
+      fs.writeFileSync(
+        path.join(dryHome, ".config/opencode/plugins/agent-session-namer/clients.mjs"),
+        "// modified locally"
+      );
+      const dryCheck = installLocal({
+        buildFn: () => {},
+        findOpencodeFn: () => "opencode",
+        targets: ["opencode"],
+        homeDir: dryHome,
+        dryRun: true,
+      });
+      assert.equal(dryCheck.ok, false);
+      assert.equal(dryCheck.results.opencode.status, "failed");
+    } finally {
+      fs.rmSync(dryHome, { recursive: true, force: true });
+    }
+  });
 });

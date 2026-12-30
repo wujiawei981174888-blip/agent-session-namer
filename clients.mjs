@@ -23,13 +23,68 @@ function isFile(p) {
   }
 }
 
+const STALE_TEMP_DIR_RE = /^namer-(?:agy|codex)?-[A-Za-z0-9_-]{6,}$/;
+
+function recordTempCleanupWarning(err) {
+  try {
+    const warnFile = path.join(dataDir(), "cleanup-warning.json");
+    let prevCount = 0;
+    if (fs.existsSync(warnFile)) {
+      try {
+        prevCount = Number(JSON.parse(fs.readFileSync(warnFile, "utf8"))?.count || 0);
+      } catch {
+        prevCount = 0;
+      }
+    }
+    fs.mkdirSync(path.dirname(warnFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      warnFile,
+      JSON.stringify({
+        code: String(err?.code || "CLEANUP_ERR").slice(0, 24),
+        count: prevCount + 1,
+        time: Math.floor(Date.now() / 1000),
+      }),
+      { encoding: "utf8", mode: 0o600 }
+    );
+  } catch {
+    // never fail caller on warning telemetry
+  }
+}
+
+function sweepStalePluginTempDirs(excludeDir) {
+  try {
+    const root = os.tmpdir();
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    const excluded = excludeDir ? path.resolve(excludeDir) : "";
+    let swept = 0;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (swept >= 5) break;
+      if (!entry.isDirectory() || !STALE_TEMP_DIR_RE.test(entry.name)) continue;
+      const full = path.join(root, entry.name);
+      if (excluded && path.resolve(full) === excluded) continue;
+      try {
+        const st = fs.lstatSync(full);
+        if (!st.isDirectory() || st.isSymbolicLink() || st.mtimeMs > cutoff) continue;
+        fs.rmSync(full, { recursive: true, force: true, maxRetries: 2, retryDelay: 40 });
+        swept++;
+      } catch {
+        // leave busy dirs for later
+      }
+    }
+  } catch {
+    // best-effort sweep
+  }
+}
+
 export function removeTempDir(dir) {
   if (!dir) return;
   try {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
-  } catch {
+  } catch (err) {
     // Windows antivirus or exiting child processes can briefly lock temp dirs;
     // never discard a completed model result or discovery list on cleanup EPERM.
+    recordTempCleanupWarning(err);
+    sweepStalePluginTempDirs(dir);
   }
 }
 
