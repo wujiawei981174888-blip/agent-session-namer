@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -837,7 +837,7 @@ describe("hooks, sidebar rename, panel security & build sync", () => {
         );
         return;
       }
-      if (req.url.endsWith("/UpdateConversationAnnotations")) {
+      if (req.url.endsWith("/UpdateConversation")) {
         updatedTitle = payload.annotations?.title || "";
         res.end(JSON.stringify({}));
         return;
@@ -866,20 +866,24 @@ describe("hooks, sidebar rename, panel security & build sync", () => {
       assert.equal(state.request, request);
       assert.ok(state.pendingTitle);
 
-      const out = execFileSync(
-        process.execPath,
-        [path.join(ROOT, "hook.mjs"), "rename", "antigravity", "--from-state", "--request", request],
-        {
-          env: {
-            ...process.env,
-            ASN_HOME: tmp,
-            ANTIGRAVITY_CONVERSATION_ID: sid,
-            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
-            ANTIGRAVITY_CSRF_TOKEN: "test-csrf",
+      const out = await new Promise((resolve, reject) => {
+        execFile(
+          process.execPath,
+          [path.join(ROOT, "hook.mjs"), "rename", "antigravity", "--from-state", "--request", request],
+          {
+            env: {
+              ...process.env,
+              ASN_HOME: tmp,
+              ANTIGRAVITY_CONVERSATION_ID: sid,
+              ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+              ANTIGRAVITY_CSRF_TOKEN: "test-csrf",
+            },
+            encoding: "utf8",
           },
-          encoding: "utf8",
-        }
-      );
+          (err, stdout, stderr) =>
+            err ? reject(new Error(`${err.message}\nstdout=${stdout}\nstderr=${stderr}`)) : resolve(stdout)
+        );
+      });
       const parsed = JSON.parse(out.trim());
       assert.equal(parsed.status, "applied");
       assert.equal(parsed.title, state.pendingTitle);
