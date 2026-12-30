@@ -410,6 +410,9 @@ if (
     const panel = createPanelServer();
     const { url } = await panel.start();
     process.stdout.write(url + "\n");
+    if (process.argv.includes("--open")) {
+      openBrowser(url);
+    }
   } else {
     const url = await launchDetached();
     if (process.argv.includes("--link") || !openBrowser(url)) {

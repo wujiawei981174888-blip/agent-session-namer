@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -813,6 +814,82 @@ describe("hooks, sidebar rename, panel security & build sync", () => {
       assert.doesNotThrow(() => removeTempDir(path.join(tmp, "locked-temp-dir")));
     } finally {
       fs.rmSync = orig;
+    }
+  });
+
+  it("hands off Antigravity generated titles via --from-state when hook lacks local API env", async () => {
+    const savedCfg = loadConfig();
+    saveConfig({ ...savedCfg, platforms: { ...savedCfg.platforms, antigravity: "local" } });
+    const sid = "conv-from-state-1";
+    let updatedTitle = "";
+    const server = http.createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const payload = JSON.parse(body || "{}");
+      res.setHeader("Content-Type", "application/json");
+      if (req.url.endsWith("/GetConversation")) {
+        res.end(
+          JSON.stringify({
+            id: payload.conversationId,
+            metadata: { parentConversationId: "", rootConversationId: payload.conversationId },
+            annotations: { title: "New chat" },
+          })
+        );
+        return;
+      }
+      if (req.url.endsWith("/UpdateConversationAnnotations")) {
+        updatedTitle = payload.annotations?.title || "";
+        res.end(JSON.stringify({}));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    try {
+      const reply = await handleHook(
+        "antigravity",
+        {
+          conversationId: sid,
+          lastUserInput: "星河修复侧栏自动改名",
+          invocationNum: 0,
+          initialNumSteps: 0,
+        },
+        { hasAgyApi: () => false }
+      );
+      const ctx = reply.injectSteps[0].systemMessage.systemMessage;
+      assert.match(ctx, /rename antigravity --from-state --request ([0-9a-f]{24})/);
+      assert.doesNotMatch(ctx, /write_file/);
+      const request = ctx.match(/--request ([0-9a-f]{24})/)[1];
+      const state = JSON.parse(fs.readFileSync(statePathFor("antigravity", sid), "utf8"));
+      assert.equal(state.request, request);
+      assert.ok(state.pendingTitle);
+
+      const out = execFileSync(
+        process.execPath,
+        [path.join(ROOT, "hook.mjs"), "rename", "antigravity", "--from-state", "--request", request],
+        {
+          env: {
+            ...process.env,
+            ASN_HOME: tmp,
+            ANTIGRAVITY_CONVERSATION_ID: sid,
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+            ANTIGRAVITY_CSRF_TOKEN: "test-csrf",
+          },
+          encoding: "utf8",
+        }
+      );
+      const parsed = JSON.parse(out.trim());
+      assert.equal(parsed.status, "applied");
+      assert.equal(parsed.title, state.pendingTitle);
+      assert.equal(updatedTitle, state.pendingTitle);
+      const finalState = JSON.parse(fs.readFileSync(statePathFor("antigravity", sid), "utf8"));
+      assert.equal(finalState.status, "applied");
+      assert.equal(finalState.title, state.pendingTitle);
+    } finally {
+      server.close();
+      saveConfig(savedCfg);
     }
   });
 });

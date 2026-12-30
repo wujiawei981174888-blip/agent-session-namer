@@ -726,6 +726,43 @@ export async function handleHook(app, event, deps = {}) {
     const result = await generateAndRename(app, sid, prompt.trim(), cwd, c, prior, turn, deps);
     if (!result) return {};
 
+    // Antigravity PreInvocation hooks do not receive ANTIGRAVITY_LS_ADDRESS / CSRF token;
+    // persist the generated title in state and hand off a fixed --from-state command to run_command.
+    if (
+      app === "antigravity" &&
+      result.status === "suggested" &&
+      result.reason === "no_local_api" &&
+      result.title
+    ) {
+      const request = crypto.randomBytes(12).toString("hex");
+      const marker = { status: "requested", request, pendingTitle: result.title };
+      if (prior?.title) marker.title = prior.title;
+      if (turn) marker.turn = turn;
+      writeAtomic(statePath, marker);
+      writeAtomic(path.join(path.dirname(statePath), "latest.json"), {
+        status: "suggested",
+        suggestion: result.title,
+        ...(turn ? { turn } : {}),
+        title: result.title,
+      });
+      recordActivity(app, {
+        status: "requested",
+        title: result.title,
+        engine: c.engine,
+        reason: "pending_apply",
+      });
+      const script = shellQuote(deps.scriptPath || THIS_FILE);
+      const applyCmd = `node ${script} rename antigravity --from-state --request ${request}`;
+      const parts = [
+        `会话标题插件：后台已用低档模型拟好标题，请同步执行一次以下固定命令写入侧栏（无需写文件，也无需重拟标题）：${applyCmd} 。`,
+        "禁止将标题或用户输入拼入命令、管道或脚本。若命令执行失败，不要重试。用户主要任务优先。",
+      ];
+      if (c.protect) {
+        parts.push("保护手动标题：若脚本提示已手动改名则跳过，不要强行覆盖。");
+      }
+      return { injectSteps: [{ systemMessage: { systemMessage: parts.join("") } }] };
+    }
+
     const record = { status: result.status };
     if (result.status === "suggested") {
       record.suggestion = result.title;
@@ -995,6 +1032,7 @@ async function readTitle() {
 async function runRenameCli(argv) {
   const app = argv[0];
   const isFromFile = argv[1] === "--from-file";
+  const isFromState = argv[1] === "--from-state";
   const hasExplicitFilePath = isFromFile && Boolean(argv[2]) && !argv[2].startsWith("-");
   let filePath = hasExplicitFilePath ? argv[2] : null;
   let request;
@@ -1035,11 +1073,24 @@ async function runRenameCli(argv) {
       }
     }
   }
-  const title = isFromFile
-    ? readAndConsumeTitleFile(app, sanitizeSid(app, sid), filePath, request)
-    : argv[1] === "--stdin"
-      ? await readTitle()
-      : argv[1];
+  let title;
+  if (isFromState) {
+    const cleanSid = sanitizeSid(app, sid);
+    const prior = readJsonIfExists(statePathFor(app, cleanSid));
+    if (!request || prior?.request !== request) {
+      throw new Error("请求标识与当前状态不匹配");
+    }
+    if (typeof prior?.pendingTitle !== "string" || !prior.pendingTitle.trim()) {
+      throw new Error("缺少待写入标题");
+    }
+    title = prior.pendingTitle;
+  } else if (isFromFile) {
+    title = readAndConsumeTitleFile(app, sanitizeSid(app, sid), filePath, request);
+  } else if (argv[1] === "--stdin") {
+    title = await readTitle();
+  } else {
+    title = argv[1];
+  }
   const c = effective(loadConfig(), app);
   const outcome = await applyRename(app, sid, title, {
     protect: c.protect,
