@@ -29,6 +29,7 @@ import {
   generate,
   isGreeting,
   isSensitive,
+  isSlashCommand,
   loadConfig,
   projectHint,
   readJsonIfExists,
@@ -191,11 +192,10 @@ export function buildHostResponse(
   };
 
   const script = shellQuote(scriptPath);
-  const quotedTitleFile = titleFile ? shellQuote(titleFile) : null;
-  const useFileHandoff = app === "antigravity" && Boolean(script && quotedTitleFile && request);
+  const useFileHandoff = app === "antigravity" && Boolean(script && titleFile && request);
   const native = ["codex", "antigravity"].includes(app) && script;
   const fileRenameCmd = useFileHandoff
-    ? `node ${script} rename ${app} --from-file ${quotedTitleFile} --sid ${sanitizeSid(app, sid)} --request ${request}`
+    ? `node ${script} rename ${app} --from-file --request ${request}`
     : "";
   const renameCmd = native
     ? `node ${script} rename ${app} --stdin --sid ${sanitizeSid(app, sid)}${request ? " --request " + request : ""}`
@@ -361,9 +361,18 @@ async function renameLocked(
       return info;
     }
 
-    const conv = await getConv(sid, env);
-    if (conv?.metadata?.parentConversationId) {
-      return { status: "skipped", reason: "subagent" };
+    let conv;
+    try {
+      conv = await getConv(sid, env);
+    } catch (err) {
+      if (isNonConversationAgyError(err)) {
+        return { status: "skipped", reason: "not_a_conversation" };
+      }
+      throw err;
+    }
+    const nonRenameableReason = agyNonRenameableReason(conv, sid);
+    if (nonRenameableReason) {
+      return { status: "skipped", reason: nonRenameableReason };
     }
     const old = conv?.annotations?.title || "";
     if (!force && protect && prev?.title && prev.title !== old) {
@@ -491,8 +500,14 @@ async function generateAndRename(app, sid, prompt, cwd, c, prior, turn, deps = {
       return { status: "suggested", title, reason: "no_local_api" };
     }
 
-    const conv = await getConv(sid, env);
-    if (conv?.metadata?.parentConversationId) return null;
+    let conv;
+    try {
+      conv = await getConv(sid, env);
+    } catch (err) {
+      if (isNonConversationAgyError(err)) return null;
+      throw err;
+    }
+    if (agyNonRenameableReason(conv, sid)) return null;
     const old = conv?.annotations?.title || "";
     if (prior?.title && c.protect && prior.title !== old) {
       return { status: "changed", reason: "manual_edit" };
@@ -555,19 +570,88 @@ function resolveTurnKey(app, event, prompt) {
   return `${step}:${sha256(prompt).slice(0, 12)}`;
 }
 
+function isNonConversationAgyError(err) {
+  const text = `${err?.code || ""} ${err?.detail || ""} ${err?.message || ""}`;
+  return /trajectory is not a conversation|CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION|CORTEX_TRAJECTORY_TYPE_SUBAGENT/i.test(
+    text
+  );
+}
+
+function agyNonRenameableReason(conv, sid) {
+  if (conv?.metadata?.parentConversationId) return "subagent";
+  if (conv?.metadata?.rootConversationId && conv.metadata.rootConversationId !== sid) {
+    return "subagent";
+  }
+  return null;
+}
+
+function isNonRenameableEvent(app, event, sid, env) {
+  if (
+    env.ASN_GENERATING ||
+    event.agent_id ||
+    event.agentId ||
+    event.parent_session_id ||
+    event.parentSessionId ||
+    event.parent_conversation_id ||
+    event.parentConversationId ||
+    event.isSubagent === true ||
+    event.isSideQuestion === true
+  ) {
+    return true;
+  }
+  if (event.rootConversationId && sid && event.rootConversationId !== sid) {
+    return true;
+  }
+  if (
+    typeof event.trajectoryType === "string" &&
+    /SIDE_QUESTION|SUBAGENT|BACKGROUND/i.test(event.trajectoryType)
+  ) {
+    return true;
+  }
+  if (
+    app === "antigravity" &&
+    typeof env.ANTIGRAVITY_CONVERSATION_ID === "string" &&
+    env.ANTIGRAVITY_CONVERSATION_ID.trim() === sid &&
+    typeof env.ANTIGRAVITY_ROOT_CONVERSATION_ID === "string" &&
+    env.ANTIGRAVITY_ROOT_CONVERSATION_ID.trim() &&
+    env.ANTIGRAVITY_ROOT_CONVERSATION_ID.trim() !== sid
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function checkAgyRenameable(sid, env, deps = {}) {
+  const hasApi = deps.hasAgyApi ? deps.hasAgyApi() : Boolean(getAgyApiConfig(env));
+  if (!hasApi && !deps.getAgyConversation) return { renameable: true };
+  const getConv = deps.getAgyConversation || getAgyConversation;
+  try {
+    const conv = await getConv(sid, env, { timeoutMs: 2_000 });
+    const reason = agyNonRenameableReason(conv, sid);
+    if (reason) return { renameable: false, reason };
+    return { renameable: true };
+  } catch (err) {
+    if (isNonConversationAgyError(err)) {
+      return { renameable: false, reason: "not_a_conversation" };
+    }
+    // Fail open on transient local API errors or brand-new unsaved conversations.
+    return { renameable: true };
+  }
+}
+
 export async function handleHook(app, event, deps = {}) {
   if (!PLATFORMS.includes(app)) throw new Error("unknown host");
   if (!event || typeof event !== "object") return {};
 
   const env = deps.env || process.env;
   if (isTempNamerCwd(event.cwd)) return {};
-  if (env.ASN_GENERATING || event.agent_id || event.parent_session_id) return {};
 
   let sid = app === "antigravity" ? event.conversationId : event.session_id;
   const prompt = app === "antigravity" ? event.lastUserInput : event.prompt;
   if (typeof sid !== "string" || !sid.trim()) return {};
   if (app === "codex" || app === "antigravity") sid = sanitizeSid(app, sid);
-  if (typeof prompt !== "string" || !prompt.trim() || prompt.trimStart().startsWith("/")) {
+  if (isNonRenameableEvent(app, event, sid, env)) return {};
+  if (typeof prompt !== "string" || !prompt.trim() || isSlashCommand(prompt)) {
     return {};
   }
 
@@ -588,10 +672,21 @@ export async function handleHook(app, event, deps = {}) {
 
   try {
     const prior = readJsonIfExists(statePath);
+    if (prior?.status === "skipped" && (prior.reason === "subagent" || prior.reason === "not_a_conversation")) {
+      return {};
+    }
     if (prior && (!dynamic || (c.protect && prior.status === "changed"))) return {};
 
     const turn = resolveTurnKey(app, event, prompt);
     if (prior && turn && prior.turn === turn) return {};
+
+    if (app === "antigravity") {
+      const check = await checkAgyRenameable(sid, env, deps);
+      if (!check.renameable) {
+        writeAtomic(statePath, { status: "skipped", reason: check.reason });
+        return {};
+      }
+    }
 
     const cwd = typeof event.cwd === "string" ? event.cwd : "";
 
@@ -839,10 +934,18 @@ function samePath(a, b) {
 }
 
 function readAndConsumeTitleFile(app, sid, rawFilePath, request) {
-  if (typeof rawFilePath !== "string" || !rawFilePath.trim()) {
+  const statePath = statePathFor(app, sid);
+  const prior = readJsonIfExists(statePath);
+  const targetPath =
+    typeof rawFilePath === "string" && rawFilePath.trim()
+      ? rawFilePath.trim()
+      : typeof prior?.titleFile === "string"
+        ? prior.titleFile.trim()
+        : "";
+  if (!targetPath) {
     throw new Error("缺少标题文件路径");
   }
-  const resolvedPath = path.resolve(rawFilePath.trim());
+  const resolvedPath = path.resolve(targetPath);
   const base = path.basename(resolvedPath);
   const match = TITLE_FILE_RE.exec(base);
   if (!match) {
@@ -851,8 +954,6 @@ function readAndConsumeTitleFile(app, sid, rawFilePath, request) {
   if (request && match[1].toLowerCase() !== String(request).toLowerCase()) {
     throw new Error("标题文件与请求标识不匹配");
   }
-  const statePath = statePathFor(app, sid);
-  const prior = readJsonIfExists(statePath);
   if (prior?.titleFile && !samePath(resolvedPath, prior.titleFile)) {
     throw new Error("标题文件路径与当前请求不匹配");
   }
@@ -894,11 +995,12 @@ async function readTitle() {
 async function runRenameCli(argv) {
   const app = argv[0];
   const isFromFile = argv[1] === "--from-file";
-  const filePath = isFromFile ? argv[2] : null;
+  const hasExplicitFilePath = isFromFile && Boolean(argv[2]) && !argv[2].startsWith("-");
+  let filePath = hasExplicitFilePath ? argv[2] : null;
   let request;
   let sid = null;
   let force = false;
-  for (let i = isFromFile ? 3 : 2; i < argv.length; i++) {
+  for (let i = hasExplicitFilePath ? 3 : 2; i < argv.length; i++) {
     if (argv[i] === "--sid" && argv[i + 1]) {
       sid = argv[++i];
     } else if (argv[i] === "--request") {
@@ -908,13 +1010,30 @@ async function runRenameCli(argv) {
       force = true;
     }
   }
+  const envSid =
+    app === "antigravity"
+      ? process.env.ANTIGRAVITY_CONVERSATION_ID
+      : app === "opencode"
+        ? process.env.OPENCODE_SESSION_ID
+        : process.env.CODEX_THREAD_ID;
   if (!sid) {
-    sid =
-      app === "antigravity"
-        ? process.env.ANTIGRAVITY_CONVERSATION_ID
-        : app === "opencode"
-          ? process.env.OPENCODE_SESSION_ID
-          : process.env.CODEX_THREAD_ID;
+    sid = envSid;
+  } else if (
+    isFromFile &&
+    request &&
+    envSid &&
+    sid !== envSid &&
+    (!filePath || TITLE_FILE_RE.test(path.basename(filePath)))
+  ) {
+    // Recover if an LLM mistyped the long UUID in --sid/--from-file while the host env SID holds the matching request.
+    const passedPrior = readJsonIfExists(statePathFor(app, sanitizeSid(app, sid)));
+    if (!passedPrior || passedPrior.request !== request) {
+      const envPrior = readJsonIfExists(statePathFor(app, sanitizeSid(app, envSid)));
+      if (envPrior && envPrior.request === request && envPrior.titleFile) {
+        sid = envSid;
+        filePath = envPrior.titleFile;
+      }
+    }
   }
   const title = isFromFile
     ? readAndConsumeTitleFile(app, sanitizeSid(app, sid), filePath, request)

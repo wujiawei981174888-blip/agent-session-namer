@@ -585,4 +585,205 @@ describe("hooks, sidebar rename, panel security & build sync", () => {
     assert.equal(parsed.status, "suggested");
     assert.equal(parsed.suggestion, "星河游记-无EOF管道");
   });
+
+  it("skips real slash commands while allowing prompts starting with Unix file paths", async () => {
+    const slashReply = await handleHook("antigravity", {
+      conversationId: "conv-slash-1",
+      lastUserInput: "/compact",
+      invocationNum: 0,
+      initialNumSteps: 0,
+    });
+    assert.deepEqual(slashReply, {});
+    assert.equal(fs.existsSync(statePathFor("antigravity", "conv-slash-1")), false);
+
+    const btwReply = await handleHook("antigravity", {
+      conversationId: "conv-slash-2",
+      lastUserInput: "/btw 这个问题怎么回事",
+      invocationNum: 0,
+      initialNumSteps: 0,
+    });
+    assert.deepEqual(btwReply, {});
+
+    const pathReply = await handleHook("antigravity", {
+      conversationId: "conv-unix-path-1",
+      lastUserInput: "/Users/jkc_mac/.codex/visualizations/2026/12/20/01a29434-0c2b-7f62-ba51-1c4db0a99f9a/Mizar-productization-TODO.md\n读取文件。你认为是否合理。",
+      invocationNum: 0,
+      initialNumSteps: 0,
+    });
+    assert.equal(pathReply.injectSteps?.length, 1);
+    assert.match(pathReply.injectSteps[0].systemMessage.systemMessage, /rename antigravity/);
+  });
+
+  it("renames cleanly on turn 2 via UUID-free --from-file --request and recovers mistyped UUIDs", async () => {
+    const artifactDir = path.join(tmp, "agy-turn2");
+    const sid = "d41bd3ac-4cf9-4bd6-a955-291d1a314786";
+    // Turn 1 skipped by slash command -> no state recorded
+    assert.deepEqual(
+      await handleHook("antigravity", {
+        conversationId: sid,
+        lastUserInput: "/plan",
+        invocationNum: 0,
+        initialNumSteps: 0,
+        artifactDirectoryPath: artifactDir,
+      }),
+      {}
+    );
+
+    // Turn 2 triggers with initialNumSteps > 0 and emits UUID-free shell command
+    const reply = await handleHook("antigravity", {
+      conversationId: sid,
+      lastUserInput: "星河修订产品化待办",
+      invocationNum: 0,
+      initialNumSteps: 21,
+      artifactDirectoryPath: artifactDir,
+    });
+    const ctx = reply.injectSteps[0].systemMessage.systemMessage;
+    const reqMatch = ctx.match(/rename antigravity --from-file --request ([0-9a-f]{24})/);
+    assert.ok(reqMatch, `expected UUID-free rename command, got: ${ctx}`);
+    assert.doesNotMatch(ctx, /--from-file '.*' --sid/);
+    const request = reqMatch[1];
+
+    const titleFile = path.join(artifactDir, "scratch", `asn-title-${request}.txt`);
+    fs.mkdirSync(path.dirname(titleFile), { recursive: true });
+    fs.writeFileSync(titleFile, "星河游记-第二轮改名\n", "utf8");
+
+    // 1. UUID-free invocation resolves sid from ANTIGRAVITY_CONVERSATION_ID and titleFile from state
+    const out1 = execFileSync(
+      process.execPath,
+      [path.join(ROOT, "hook.mjs"), "rename", "antigravity", "--from-file", "--request", request],
+      {
+        env: {
+          ...process.env,
+          ASN_HOME: tmp,
+          ANTIGRAVITY_CONVERSATION_ID: sid,
+          ANTIGRAVITY_LS_ADDRESS: "",
+          ANTIGRAVITY_CSRF_TOKEN: "",
+        },
+        encoding: "utf8",
+      }
+    );
+    const parsed1 = JSON.parse(out1.trim());
+    assert.equal(parsed1.status, "suggested");
+    assert.equal(parsed1.suggestion, "星河游记-第二轮改名");
+    assert.equal(fs.existsSync(titleFile), false);
+
+    // 2. Also recovers if caller explicitly passed a mistyped UUID while env SID matches request
+    saveConfig({ ...cloneDefaults(), frequency: "dynamic" });
+    const reply2 = await handleHook("antigravity", {
+      conversationId: sid,
+      lastUserInput: "星河再次触发",
+      invocationNum: 0,
+      initialNumSteps: 30,
+      artifactDirectoryPath: artifactDir,
+    });
+    const req2 = reply2.injectSteps[0].systemMessage.systemMessage.match(/--request ([0-9a-f]{24})/)[1];
+    const titleFile2 = path.join(artifactDir, "scratch", `asn-title-${req2}.txt`);
+    fs.writeFileSync(titleFile2, "星河游记-纠偏改名\n", "utf8");
+
+    const mistypedSid = "d41bd3ac-4cf9-4bd6-a955-1c4db0a99f9a";
+    const mistypedPath = path.join(tmp, mistypedSid, "scratch", `asn-title-${req2}.txt`);
+    const out2 = execFileSync(
+      process.execPath,
+      [
+        path.join(ROOT, "hook.mjs"),
+        "rename",
+        "antigravity",
+        "--from-file",
+        mistypedPath,
+        "--sid",
+        mistypedSid,
+        "--request",
+        req2,
+      ],
+      {
+        env: {
+          ...process.env,
+          ASN_HOME: tmp,
+          ANTIGRAVITY_CONVERSATION_ID: sid,
+          ANTIGRAVITY_LS_ADDRESS: "",
+          ANTIGRAVITY_CSRF_TOKEN: "",
+        },
+        encoding: "utf8",
+      }
+    );
+    const parsed2 = JSON.parse(out2.trim());
+    assert.equal(parsed2.status, "suggested");
+    assert.equal(parsed2.suggestion, "星河游记-纠偏改名");
+    assert.equal(fs.existsSync(titleFile2), false);
+  });
+
+  it("does not hook Antigravity side questions or subagents", async () => {
+    saveConfig({ ...cloneDefaults(), frequency: "dynamic" });
+
+    // 1. Side question detected via GetConversation 404 (CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION)
+    const sideSid = "f5484326-efa5-4b29-af80-1c0f3e471b0e";
+    let sideCalls = 0;
+    const sideDeps = {
+      hasAgyApi: () => true,
+      getAgyConversation: async () => {
+        sideCalls++;
+        const err = new Error("Antigravity ConversationService/GetConversation 返回 HTTP 404");
+        err.status = 404;
+        err.code = "not_found";
+        err.detail =
+          "not_found: conversation not found: trajectory has type CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION: trajectory is not a conversation";
+        throw err;
+      },
+    };
+    assert.deepEqual(
+      await handleHook(
+        "antigravity",
+        { conversationId: sideSid, lastUserInput: "侧对话测试", invocationNum: 0, initialNumSteps: 33 },
+        sideDeps
+      ),
+      {}
+    );
+    // Subsequent turns short-circuit from cached skipped state without another RPC call
+    assert.deepEqual(
+      await handleHook(
+        "antigravity",
+        { conversationId: sideSid, lastUserInput: "侧对话第二轮", invocationNum: 0, initialNumSteps: 40 },
+        sideDeps
+      ),
+      {}
+    );
+    assert.equal(sideCalls, 1);
+    const directSide = await applyRename("antigravity", sideSid, "星河-侧对话", { deps: sideDeps });
+    assert.equal(directSide.status, "skipped");
+    assert.equal(directSide.reason, "not_a_conversation");
+
+    // 2. Subagent detected in 0ms via ANTIGRAVITY_ROOT_CONVERSATION_ID !== ANTIGRAVITY_CONVERSATION_ID
+    const subSidEnv = "sub-conv-env-1";
+    assert.deepEqual(
+      await handleHook(
+        "antigravity",
+        { conversationId: subSidEnv, lastUserInput: "子代理任务", invocationNum: 0, initialNumSteps: 0 },
+        {
+          env: {
+            ANTIGRAVITY_CONVERSATION_ID: subSidEnv,
+            ANTIGRAVITY_ROOT_CONVERSATION_ID: "root-conv-1",
+          },
+        }
+      ),
+      {}
+    );
+
+    // 3. Subagent detected via GetConversation metadata.parentConversationId / rootConversationId
+    const subSidApi = "sub-conv-api-1";
+    assert.deepEqual(
+      await handleHook(
+        "antigravity",
+        { conversationId: subSidApi, lastUserInput: "子代理任务二", invocationNum: 0, initialNumSteps: 0 },
+        {
+          hasAgyApi: () => true,
+          getAgyConversation: async () => ({
+            id: subSidApi,
+            metadata: { parentConversationId: "parent-conv-1", rootConversationId: "root-conv-1" },
+          }),
+        }
+      ),
+      {}
+    );
+    assert.equal(JSON.parse(fs.readFileSync(statePathFor("antigravity", subSidApi), "utf8")).reason, "subagent");
+  });
 });

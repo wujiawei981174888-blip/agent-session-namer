@@ -305,6 +305,15 @@ export function isGreeting(text) {
   );
 }
 
+/**
+ * Detect actual slash commands (e.g. `/plan`, `/compact`, `/plugin:list`) without
+ * misclassifying Unix absolute file paths (e.g. `/Users/foo/bar.md` or `/etc/hosts`).
+ */
+export function isSlashCommand(text) {
+  if (typeof text !== "string") return false;
+  return /^\/[A-Za-z][A-Za-z0-9_:-]*(?=\s|$)/.test(text.trimStart());
+}
+
 const SUBDIR_RE = /^(src|app|web|client|server|frontend|backend|packages)$/i;
 const DRIVE_ROOT_RE = /^[A-Za-z]:$/;
 const IGNORE_DIR_RE =

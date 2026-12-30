@@ -16,6 +16,7 @@ import {
   extractFolderHint,
   isGreeting,
   isSensitive,
+  isSlashCommand,
   loadConfig,
   projectHint,
   readJsonIfExists,
@@ -143,7 +144,7 @@ export function createOpenCodePlugin() {
           const promptText = e?.prompt?.text;
           if (typeof sid !== "string" || !sid.trim()) return;
           if (typeof promptText !== "string" || !promptText.trim()) return;
-          if (promptText.trimStart().startsWith("/")) return;
+          if (isSlashCommand(promptText)) return;
 
           const c = effective(loadConfig(), "opencode");
           if (!c.enabled || c.disabled.includes("opencode")) return;
@@ -216,7 +217,7 @@ export function createOpenCodePlugin() {
           if (!c.enabled || c.disabled.includes("opencode")) return;
           const prompt = (output?.parts || []).filter(p => p.type === "text" && !p.synthetic && !p.ignored)
             .map(p => p.text).join("\n").trim();
-          if (!prompt || prompt.startsWith("/") || isSensitive(prompt.slice(0, c.max_chars))) return;
+          if (!prompt || isSlashCommand(prompt) || isSensitive(prompt.slice(0, c.max_chars))) return;
           const sid = input.sessionID;
           const turn = input.messageID || output?.message?.id;
           rememberPrompt(sid, { prompt, cwd: directory, turn });
